@@ -1,0 +1,7 @@
+{
+  "title": "PopupHost",
+  "body": [
+    { "type": "text", "id": "source", "label": "原文", "muted": true },
+    { "type": "text", "id": "result", "label": "译文  ·  {target_language}", "streaming": true }
+  ]
+}

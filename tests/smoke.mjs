@@ -10,6 +10,8 @@ import {runInNewContext} from 'node:vm';
 
 const dir=mkdtempSync(resolve("target/smoke-"));
 for (const exe of ["cli.exe","popuphost.exe"]) copyFileSync("target/release/"+exe, join(dir,exe));
+// Keep the test window open if an unrelated app takes focus. focus.ps1 tests blur.
+writeFileSync(join(dir,'settings.json'),JSON.stringify({pinned:true}));
 const requests=[];
 const server=createServer(async(req,res)=>{
   let body="";
@@ -45,24 +47,30 @@ try {
   const pid=ps('$p.Id');
   assert.ok(pid);
   const windowScript = `
-    Add-Type -AssemblyName UIAutomationClient
-    $win=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+    Add-Type -Path ./tests/PopupWindows.cs
+    $handles=[PopupWindows]::Find($p.Id)
+    if ($handles.Length -ne 1) {throw 'Expected one test popup'}
+    $hwnd=$handles[0]
   `;
-  assert.equal(ps('$p.MainWindowTitle'),"PopupHost");
-  assert.equal(ps(`
-    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class PopupTest { [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags); }'
-    [PopupTest]::SetWindowPos($p.MainWindowHandle,[IntPtr]::Zero,0,0,780,580,6)
-  `),'True');
+  assert.equal(ps(windowScript+'[PopupWindows]::SetWindowPos($hwnd,[IntPtr]::Zero,0,0,780,580,6)'),'True');
   await new Promise(r=>setTimeout(r,400));
-  const bounds=windowScript+'$win.Current.BoundingRectangle.Size.ToString()';
+  const bounds=windowScript+`
+    Add-Type -AssemblyName UIAutomationClient
+    $win=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $win.Current.BoundingRectangle.Size.ToString()
+  `;
   const resized=ps(bounds);
   assert.notEqual(resized,'');
-  assert.equal(ps('$p.CloseMainWindow()'),'True');
+  assert.equal(ps(windowScript+'[PopupWindows]::PostMessageW($hwnd,16,0,0)'),'True');
   await new Promise(r=>setTimeout(r,400));
   console.log("Saved size",readFileSync(join(dir,"size.json"),"utf8"));
+  // First invocation used the embedded layout. A custom button should not invalidate the cache.
+  const layout=JSON.parse(readFileSync("translation.json","utf8"));
+  layout.body.push({type:"row",children:[{type:"spacer"},{type:"button",label:"Copy",action:"copy",target:"result"}]});
+  writeFileSync(join(dir,"translation.json"),JSON.stringify(layout));
   await run();
   assert.equal(ps('$p.Id'),pid);
-  assert.equal(ps('$p.MainWindowTitle'),"PopupHost");
+
   assert.equal(ps(bounds),resized);
   assert.equal(requests.length,1);
   const url='http://127.0.0.1:'+env.POPUPHOST_PORT+'/v1/sessions';

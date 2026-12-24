@@ -1,0 +1,23 @@
+{
+  "title": "任务报告",
+  "width": 460,
+  "height": 312,
+  "body": [
+    {
+      "type": "text", "id": "summary", "label": "处理进度",
+      "text": "已完成 128 / 128", "font_size": 15, "weight": 2, "muted": true
+    },
+    {
+      "type": "text", "id": "result", "label": "结果",
+      "text": "报告已生成。\n共处理 128 条记录，未发现错误。", "weight": 3
+    },
+    {
+      "type": "row",
+      "children": [
+        { "type": "spacer" },
+        { "type": "button", "label": "复制", "action": "copy", "target": "result" },
+        { "type": "button", "label": "确定", "action": "close", "primary": true }
+      ]
+    }
+  ]
+}

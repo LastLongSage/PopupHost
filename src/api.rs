@@ -1,3 +1,4 @@
+use crate::document::{Block, Document};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -7,7 +8,7 @@ use axum::{
 };
 use base64::prelude::*;
 use cpui::{Bitmap, Waker, Window};
-use popuphost::{Create, Delta, Session, state_dir};
+use popuphost::{Create, Delta as Change, Session, state_dir};
 use std::{
     collections::HashMap,
     fs,
@@ -19,11 +20,16 @@ pub struct Sessions {
     next: u64,
     pub panels: HashMap<Window, Panel>,
 }
+#[derive(serde::Deserialize)]
+struct Alert {
+    #[serde(default)]
+    title: String,
+    message: String,
+    icon: Option<String>,
+}
 pub struct Panel {
     pub icon: Bitmap,
-    pub content: Create,
-    pub result: String,
-    pub error: Option<String>,
+    pub content: Document,
     pub done: bool,
     pub opened: bool,
     pub pinned: bool,
@@ -59,8 +65,38 @@ fn decode_icon(value: Option<&str>) -> Result<Bitmap, Status> {
 
 async fn create(
     State(host): State<Host>,
-    Json(mut content): Json<Create>,
+    Json(content): Json<Create>,
 ) -> Result<Json<Session>, Status> {
+    open_panel(host, Document::two_panes(content), false)
+}
+
+async fn render(
+    State(host): State<Host>,
+    Json(doc): Json<Document>,
+) -> Result<Json<Session>, (Status, &'static str)> {
+    doc.validate().map_err(|msg| (Status::BAD_REQUEST, msg))?;
+    open_panel(host, doc, false).map_err(|status| (status, "cannot open panel"))
+}
+
+async fn alert(
+    State(host): State<Host>,
+    Json(alert): Json<Alert>,
+) -> Result<Json<Session>, Status> {
+    if alert.message.trim().is_empty() {
+        return Err(Status::BAD_REQUEST);
+    }
+    let title = match alert.title.trim() {
+        "" => "提示".to_owned(),
+        t => t.to_owned(),
+    };
+    open_panel(
+        host,
+        Document::alert(title, alert.message, alert.icon),
+        true,
+    )
+}
+
+fn open_panel(host: Host, mut content: Document, done: bool) -> Result<Json<Session>, Status> {
     let icon = decode_icon(content.icon.take().as_deref())?;
     let mut sessions = host.0.lock().unwrap();
     if sessions.panels.len() >= 32 {
@@ -73,9 +109,7 @@ async fn create(
         Panel {
             icon,
             content,
-            result: String::new(),
-            error: None,
-            done: false,
+            done,
             opened: false,
             pinned: false,
             was_focused: false,
@@ -94,12 +128,12 @@ async fn complete(State(host): State<Host>, Path(id): Path<u64>) -> Status {
 async fn change(
     State(host): State<Host>,
     Path((id, op)): Path<(u64, String)>,
-    body: Json<Delta>,
+    body: Json<Change>,
 ) -> Status {
     update(host, id, &op, Some(body))
 }
 
-fn update(host: Host, id: u64, op: &str, body: Option<Json<Delta>>) -> Status {
+fn update(host: Host, id: u64, op: &str, body: Option<Json<Change>>) -> Status {
     let mut sessions = host.0.lock().unwrap();
     let Some(p) = sessions.panels.get_mut(&Window::named(id)) else {
         return Status::NOT_FOUND;
@@ -107,19 +141,39 @@ fn update(host: Host, id: u64, op: &str, body: Option<Json<Delta>>) -> Status {
     if p.done {
         return Status::CONFLICT;
     }
-    match (op, body) {
-        ("append", Some(Json(d))) => {
-            if p.result.len() + d.text.len() > 2_000_000 {
-                return Status::PAYLOAD_TOO_LARGE;
+    if op == "complete" {
+        p.done = true;
+    } else {
+        let Some(Json(change)) = body else {
+            return Status::BAD_REQUEST;
+        };
+        let id = change.id.as_deref().unwrap_or("result");
+        let Some(field) = p.content.text(id) else {
+            return Status::NOT_FOUND;
+        };
+        let used = p
+            .content
+            .body
+            .iter()
+            .map(|b| match b {
+                Block::Text(t) => t.text.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let removed = if op == "replace" { field.text.len() } else { 0 };
+        if used - removed + change.text.len() > 2_000_000 {
+            return Status::PAYLOAD_TOO_LARGE;
+        }
+        let field = p.content.text_mut(id).unwrap();
+        match op {
+            "append" => field.text.push_str(&change.text),
+            "replace" => field.text = change.text,
+            "error" => {
+                field.error = Some(change.text);
+                p.done = true;
             }
-            p.result.push_str(&d.text);
+            _ => return Status::BAD_REQUEST,
         }
-        ("error", Some(Json(d))) => {
-            p.error = Some(d.text);
-            p.done = true;
-        }
-        ("complete", _) => p.done = true,
-        _ => return Status::BAD_REQUEST,
     }
     drop(sessions);
     host.1.wake();
@@ -169,6 +223,8 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let app = Router::new()
         .route("/v1/health", get(|| async { "PopupHost" }))
+        .route("/v1/alert", post(alert))
+        .route("/v1/render", post(render))
         .route("/v1/sessions", post(create))
         .route("/v1/sessions/{id}/complete", post(complete))
         .route("/v1/sessions/{id}/{op}", post(change))
@@ -190,6 +246,70 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_by_element_id() {
+        let host = Host(Default::default(), Waker::new(|| {}));
+        let doc: Document = serde_json::from_str(include_str!("../examples/render.json")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let id = rt
+            .block_on(render(State(host.clone()), Json(doc)))
+            .unwrap()
+            .id;
+        let change = |op, field: &str, text: &str| {
+            update(
+                host.clone(),
+                id,
+                op,
+                Some(Json(Change {
+                    id: Some(field.to_owned()),
+                    text: text.to_owned(),
+                })),
+            )
+        };
+        assert_eq!(change("replace", "summary", "Done"), Status::NO_CONTENT);
+        assert_eq!(change("replace", "result", "A"), Status::NO_CONTENT);
+        assert_eq!(change("append", "result", "B"), Status::NO_CONTENT);
+        assert_eq!(change("append", "unknown", "C"), Status::NOT_FOUND);
+        assert_eq!(
+            update(host.clone(), id, "complete", None),
+            Status::NO_CONTENT
+        );
+        assert_eq!(change("append", "result", "C"), Status::CONFLICT);
+        let guard = host.0.lock().unwrap();
+        let doc = &guard.panels[&Window::named(id)].content;
+        assert_eq!(doc.text("summary").unwrap().text, "Done");
+        assert_eq!(doc.text("result").unwrap().text, "AB");
+    }
+    #[test]
+    fn alert_is_complete_on_creation() {
+        let host = Host(Default::default(), Waker::new(|| {}));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let send = |message: &str| {
+            rt.block_on(alert(
+                State(host.clone()),
+                Json(Alert {
+                    title: String::new(),
+                    message: message.into(),
+                    icon: None,
+                }),
+            ))
+            .map(|s| s.id)
+        };
+        assert_eq!(send("  "), Err(Status::BAD_REQUEST));
+        let id = send("任务完成").unwrap();
+        assert_ne!(id, send("任务完成").unwrap());
+        assert_eq!(
+            host.0.lock().unwrap().panels[&Window::named(id)]
+                .content
+                .title(),
+            "提示"
+        );
+        assert_eq!(update(host, id, "complete", None), Status::CONFLICT);
+    }
     #[test]
     fn reset_rejects_old_bearer() {
         let dir = std::env::temp_dir().join(format!("PopupHost-test-{}", std::process::id()));
@@ -237,7 +357,10 @@ mod tests {
                 host.clone(),
                 id,
                 "append",
-                Some(Json(Delta { text: text.into() })),
+                Some(Json(Change {
+                    id: None,
+                    text: text.into(),
+                })),
             )
         };
         assert_eq!(append(a, "A"), Status::NO_CONTENT);
@@ -250,8 +373,22 @@ mod tests {
         assert_eq!(append(a, "!"), Status::NO_CONTENT);
         {
             let s = host.0.lock().unwrap();
-            assert_eq!(s.panels[&Window::named(a)].result, "A!");
-            assert_eq!(s.panels[&Window::named(b)].result, "B");
+            assert_eq!(
+                s.panels[&Window::named(a)]
+                    .content
+                    .text("result")
+                    .unwrap()
+                    .text,
+                "A!"
+            );
+            assert_eq!(
+                s.panels[&Window::named(b)]
+                    .content
+                    .text("result")
+                    .unwrap()
+                    .text,
+                "B"
+            );
         }
         for _ in 2..32 {
             open().unwrap();

@@ -8,6 +8,8 @@
 2. 在「PopupHost 翻译」设置中选择 `cli.exe`。默认路径为 `D:\App\popups\cli.exe`。程序移动后需更新此项。
 3. 在 CLI 同目录的 `cli.conf` 配置模型和密钥，并保留 `popuphost.exe`。无需在 MioClip 输入密钥。缓存命中时直接显示已有译文，否则 CLI 会把选文发送给配置的模型。原文和译文保存在 `cache.sqlite` 中。
 
+CLI 通过 `/v1/render` 创建窗口，默认按同目录 `translation.json` 渲染。编辑该文件可调整展示布局，无需更新扩展或重启 MioClip。
+
 ## 开发
 
 在仓库根目录运行 `./ext/package.ps1`，归档只包含清单与动作脚本。构建主程序后运行 `node tests/smoke.mjs`，测试用模拟的 MioClip 接口调用实际 CLI 和窗口，模型请求只访问本机的测试服务。

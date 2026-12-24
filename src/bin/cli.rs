@@ -1,5 +1,5 @@
 use base64::prelude::*;
-use popuphost::{Create, Delta, Session, address, state_dir};
+use popuphost::{Delta, Session, address, document::Document, state_dir};
 use reqwest::blocking::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -107,13 +107,29 @@ impl Config {
         body
     }
 }
+fn translation_layout(template: &str, input: &str, language: &str) -> Result<Document> {
+    let mut doc: Document = serde_json::from_str(template.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("translation.json 格式错误：{e}"))?;
+    doc.validate()
+        .map_err(|e| format!("translation.json 布局无效：{e}"))?;
+    doc.text_mut("source")
+        .ok_or("translation.json 缺少 source 文本框")?
+        .text = input.to_owned();
+    let result = doc
+        .text_mut("result")
+        .ok_or("translation.json 缺少 result 文本框")?;
+    result.text.clear();
+    result.label = result.label.replace("{target_language}", language);
+    Ok(doc)
+}
+
 struct Popup {
     client: Client,
     url: String,
     token: String,
 }
 impl Popup {
-    fn open(dir: &Path, content: Create, token_env: Option<&str>) -> Result<Self> {
+    fn open(dir: &Path, content: Document, token_env: Option<&str>) -> Result<Self> {
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -130,7 +146,7 @@ impl Popup {
                 && resp.text()? == "PopupHost"
             {
                 let session = client
-                    .post(format!("{url}/sessions"))
+                    .post(format!("{url}/render"))
                     .bearer_auth(&token)
                     .json(&content)
                     .send()?
@@ -163,7 +179,10 @@ impl Popup {
             .post(format!("{}/{op}", self.url))
             .bearer_auth(&self.token);
         if op != "complete" {
-            req = req.json(&Delta { text: text.into() });
+            req = req.json(&Delta {
+                id: Some("result".into()),
+                text: text.into(),
+            });
         }
         req.send()?.error_for_status()?;
         Ok(())
@@ -230,7 +249,7 @@ fn translate(dir: &Path, c: &Config, input: &str, popup: &Popup) -> Result<()> {
         )
         .optional()?;
     if let Some(text) = cached {
-        return popup.send("append", &text);
+        return popup.send("replace", &text);
     }
     let token = c.token()?;
     let mut req = Client::builder()
@@ -261,7 +280,7 @@ fn translate(dir: &Path, c: &Config, input: &str, popup: &Popup) -> Result<()> {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("模型没有返回译文")?;
-        popup.send("append", text)?;
+        popup.send("replace", text)?;
         text.to_owned()
     } else {
         stream(BufReader::new(response), |s| popup.send("append", s))?
@@ -281,21 +300,23 @@ fn run() -> Result<()> {
     let data =
         fs::read_to_string(dir.join("cli.conf")).map_err(|e| format!("读取 cli.conf 失败：{e}"))?;
     let config: Config = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
-    let icon = match config.icon.as_deref().filter(|s| !s.is_empty()) {
+    let template = match fs::read_to_string(dir.join("translation.json")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            include_str!("../../translation.json").to_owned()
+        }
+        Err(e) => return Err(format!("读取 translation.json 失败：{e}").into()),
+    };
+    let mut doc = translation_layout(&template, &args[1], &config.target_language)?;
+    doc.icon = Some(match config.icon.as_deref().filter(|s| !s.is_empty()) {
         Some(path) => BASE64_STANDARD
             .encode(fs::read(dir.join(path)).map_err(|e| format!("无法读取图标 {path}：{e}"))?),
-        None => BASE64_STANDARD.encode(popuphost::default_icon()),
-    };
-    let popup = Popup::open(
-        &dir,
-        Create {
-            icon: Some(icon),
-            source: args[1].clone(),
-            source_label: "原文".into(),
-            result_label: format!("译文  ·  {}", config.target_language),
-        },
-        config.token_env(),
-    )?;
+        None => doc
+            .icon
+            .take()
+            .unwrap_or_else(|| BASE64_STANDARD.encode(popuphost::default_icon())),
+    });
+    let popup = Popup::open(&dir, doc, config.token_env())?;
     if let Err(e) = translate(&dir, &config, &args[1], &popup) {
         let _ = popup.send("error", &e.to_string());
         return Err(e);
@@ -315,6 +336,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translation_binds_data_to_nodes() {
+        let input = "原文\n\"{target_language}\"";
+        let doc =
+            translation_layout(include_str!("../../translation.json"), input, "日语").unwrap();
+        let wire = serde_json::to_vec(&doc).unwrap();
+        let received: Document = serde_json::from_slice(&wire).unwrap();
+        received.validate().unwrap();
+        assert_eq!(received.text("source").unwrap().text, input);
+        assert_eq!(received.text("result").unwrap().label, "译文  ·  日语");
+        assert!(received.text("result").unwrap().streaming);
+        assert!(
+            translation_layout(r#"{"body":[{"type":"text","id":"source"}]}"#, "x", "en").is_err()
+        );
+    }
     #[test]
     fn windows_credential_scope() {
         assert_eq!(

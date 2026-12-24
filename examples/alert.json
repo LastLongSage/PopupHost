@@ -1,0 +1,15 @@
+{
+  "title": "提示",
+  "width": 420,
+  "height": 192,
+  "body": [
+    { "type": "text", "text": "文件已保存。" },
+    {
+      "type": "row",
+      "children": [
+        { "type": "spacer" },
+        { "type": "button", "label": "确定", "action": "close", "primary": true }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+pub mod document;
 
 // The single entry in the Windows ICO is a PNG starting after the directory.
 pub fn default_icon() -> &'static [u8] {
@@ -37,6 +38,9 @@ pub struct Session {
     pub id: u64,
 }
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Delta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub text: String,
 }

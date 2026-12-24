@@ -1,13 +1,15 @@
 #![windows_subsystem = "windows"]
 #[path = "../api.rs"]
 mod api;
+#[path = "../render.rs"]
+mod render;
 #[path = "../settings.rs"]
 mod settings;
 #[path = "../tray.rs"]
 mod tray;
 use api::{Host, Sessions};
 use cpui::{App, AppControl, IconName, Options, Ui};
-use popuphost::address;
+use popuphost::{address, document};
 use std::{
     net::TcpListener,
     sync::{Arc, Mutex},
@@ -73,18 +75,24 @@ impl App for Desktop {
             }
             p.opened = true;
             p.pinned = self.prefs.pinned;
-            app.open_window(
-                window,
-                Options::new("PopupHost")
-                    .appearance(self.prefs.appearance())
-                    .decorations(false)
-                    .focused(true)
-                    .icon(p.icon.clone())
-                    .size(self.size.0, self.size.1)
-                    .min_size(320, 240)
-                    .resizable(true)
-                    .centered(),
-            );
+            let options = Options::new(p.content.title())
+                .appearance(self.prefs.appearance())
+                .decorations(false)
+                .focused(true)
+                .icon(p.icon.clone())
+                .resizable(true)
+                .centered();
+            let options = if p.content.remember_size() {
+                options.size(self.size.0, self.size.1).min_size(320, 240)
+            } else {
+                options
+                    .size(
+                        p.content.width.map_or(self.size.0, |v| v as f32),
+                        p.content.height.map_or(self.size.1, |v| v as f32),
+                    )
+                    .min_size(300, 160)
+            };
+            app.open_window(window, options);
             app.focus_window(window);
             true
         });
@@ -115,7 +123,12 @@ impl App for Desktop {
             return;
         }
         let size = ui.window_size();
-        if !ui.window_maximized() && size.0 >= 320. && size.1 >= 240. && p.size != Some(size) {
+        if p.content.remember_size()
+            && !ui.window_maximized()
+            && size.0 >= 320.
+            && size.1 >= 240.
+            && p.size != Some(size)
+        {
             p.size = Some(size);
             if self.prefs.remember {
                 self.size = size;
@@ -123,54 +136,7 @@ impl App for Desktop {
         }
         ui.column().fill().bordered().children(|ui| {
             title_bar(ui, p);
-            ui.column()
-                .w_fill()
-                .h(((size.1 - 42.) * self.prefs.split as f32 / 100.)
-                    .clamp(76., (size.1 - 128.).max(76.)))
-                .bg_muted()
-                .px(18)
-                .py(10)
-                .gap(4)
-                .children(|ui| {
-                    ui.text(&p.content.source_label)
-                        .text_size(13)
-                        .muted()
-                        .truncate();
-                    ui.scroll().fill().children(|ui| {
-                        ui.text(&p.content.source)
-                            .w_fill()
-                            .text_size(self.prefs.top_font)
-                            .selectable();
-                    });
-                });
-            ui.column()
-                .fill()
-                .bg_surface()
-                .px(18)
-                .py(14)
-                .gap(8)
-                .children(|ui| {
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        let accent = ui.theme().accent;
-                        ui.text(&p.content.result_label)
-                            .text_size(13)
-                            .text_color(accent);
-                        if !p.done {
-                            ui.text("···").muted();
-                        }
-                    });
-                    ui.scroll().fill().stick_to_end().children(|ui| {
-                        if !p.result.is_empty() {
-                            ui.text(&p.result)
-                                .w_fill()
-                                .text_size(self.prefs.bottom_font)
-                                .selectable();
-                        }
-                        if let Some(error) = &p.error {
-                            ui.text(error).w_fill().selectable();
-                        }
-                    });
-                });
+            render::body(ui, &p.content, &self.prefs, p.done);
         });
     }
     fn close_requested(&mut self, window: cpui::Window) -> bool {
@@ -190,8 +156,8 @@ impl App for Desktop {
             .and_then(|p| p.size)
         {
             self.size = size;
+            self.save_size();
         }
-        self.save_size();
         true
     }
 }
@@ -205,7 +171,7 @@ impl Desktop {
 fn title_bar(ui: &mut Ui<'_>, panel: &mut api::Panel) {
     ui.row()
         .w_fill()
-        .h(42)
+        .h(render::TITLE_HEIGHT)
         .pl(16)
         .pr(8)
         .gap(6)
@@ -214,8 +180,10 @@ fn title_bar(ui: &mut Ui<'_>, panel: &mut api::Panel) {
         .drag_window()
         .children(|ui| {
             ui.image(&panel.icon).size(22, 22);
-            ui.text("PopupHost").text_size(14);
-            ui.spacer();
+            ui.text(panel.content.title())
+                .text_size(14)
+                .w_fill()
+                .truncate();
             let label = if panel.pinned {
                 "取消固定"
             } else {
@@ -303,14 +271,12 @@ mod tests {
             Window::MAIN,
             api::Panel {
                 icon: cpui::Bitmap::from_png(popuphost::default_icon()).unwrap(),
-                content: popuphost::Create {
+                content: document::Document::two_panes(popuphost::Create {
                     source: "Test".into(),
                     icon: None,
                     source_label: String::new(),
                     result_label: String::new(),
-                },
-                result: String::new(),
-                error: None,
+                }),
                 done: false,
                 opened: true,
                 pinned: false,
