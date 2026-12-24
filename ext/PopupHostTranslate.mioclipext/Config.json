@@ -1,0 +1,25 @@
+{
+  "name": "PopupHost 翻译",
+  "identifier": "local.popuphost.translate",
+  "version": "1.0.1",
+  "description": "点击翻译，将选中文字交给本机 PopupHost CLI。未命中缓存时由 CLI 发送至 cli.conf 配置的模型。",
+  "platforms": ["windows"],
+  "icon": "translate",
+  "options": [
+    {
+      "identifier": "exe_path",
+      "label": "PopupHost 的 cli.exe",
+      "type": "path",
+      "filters": ["exe"],
+      "default value": "D:\\App\\popups\\cli.exe"
+    }
+  ],
+  "actions": [
+    {
+      "title": "翻译",
+      "icon": "translate",
+      "requirements": ["text"],
+      "javascript file": "translate.js"
+    }
+  ]
+}
