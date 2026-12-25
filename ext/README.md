@@ -6,9 +6,9 @@
 
 1. 在 MioClip 的扩展中心导入 [PopupHostTranslate.mioclipextz](PopupHostTranslate.mioclipextz)。开发时也可直接复制整个 `PopupHostTranslate.mioclipext` 文件夹到 `%LOCALAPPDATA%\com.unifan.mioclip\extensions\`，然后退出并重新启动 MioClip。两种方式任选其一。
 2. 在「PopupHost 翻译」设置中选择 `cli.exe`。默认路径为 `D:\App\popups\cli.exe`。程序移动后需更新此项。
-3. 在 CLI 同目录的 `cli.conf` 配置模型和密钥，并保留 `popuphost.exe`。无需在 MioClip 输入密钥。缓存命中时直接显示已有译文，否则 CLI 会把选文发送给配置的模型。原文和译文保存在 `cache.sqlite` 中。
+3. 在 CLI 同目录的 `cli.toml` 配置模型和密钥，并保留 `popuphost.exe`。无需在 MioClip 输入密钥。缓存命中时直接显示已有译文，否则 CLI 会把选文发送给配置的模型。原文和译文保存在 `cache.sqlite` 中。
 
-CLI 通过 `/v1/render` 创建窗口，默认按同目录 `translation.json` 渲染。编辑该文件可调整展示布局，无需更新扩展或重启 MioClip。
+CLI 通过 `/v1/render` 创建窗口，默认按同目录 `translation.toml` 渲染。编辑该文件可调整展示布局，无需更新扩展或重启 MioClip。
 
 ## 开发
 

@@ -2,7 +2,8 @@ param([string]$Destination = (Join-Path $PSScriptRoot 'dist'))
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
-    cargo build --locked --release
+    & .\scripts\msvc.ps1
+    cargo build --locked --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     $hostFile = Join-Path $Destination 'popuphost.exe'
@@ -13,14 +14,7 @@ try {
     $examples = Join-Path $Destination 'examples'
     New-Item -ItemType Directory -Path $examples -Force | Out-Null
     Copy-Item -LiteralPath examples/render.json,examples/alert.json,examples/translation.json -Destination $examples
-    $conf = Join-Path $Destination 'cli.conf'
-    if (-not (Test-Path -LiteralPath $conf)) {
-        Copy-Item -LiteralPath cli.conf.example -Destination $conf
-    }
-    $layout = Join-Path $Destination 'translation.json'
-    if (-not (Test-Path -LiteralPath $layout)) {
-        Copy-Item -LiteralPath translation.json -Destination $layout
-    }
+    & .\scripts\defaults.ps1 -Destination $Destination -HostSettings
 } finally {
     Pop-Location
 }

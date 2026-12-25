@@ -2,6 +2,9 @@
 /.cargo-local/
 /dist/
 cli.conf
+cli.toml
+popuphost.toml
+popuphost.state
 cache.sqlite*
 /技术调研.md
 /技术调研.png

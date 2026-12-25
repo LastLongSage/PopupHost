@@ -64,6 +64,8 @@ fn windows_token(target: &str) -> Result<String> {
 struct Config {
     #[serde(default)]
     icon: Option<String>,
+    title: Option<String>,
+    template: Option<String>,
     url: String,
     #[serde(default)]
     tokenkey: String,
@@ -74,6 +76,28 @@ struct Config {
     prompt: String,
 }
 impl Config {
+    fn load(dir: &Path) -> Result<Self> {
+        match fs::read_to_string(dir.join("cli.toml")) {
+            Ok(s) => {
+                // TOML's full error display can echo a line containing a credential.
+                let s = s.trim_start_matches('\u{feff}');
+                toml::from_str(s).map_err(|e| {
+                    let line = e
+                        .span()
+                        .map(|span| 1 + s[..span.start].matches('\n').count())
+                        .unwrap_or(1);
+                    format!("cli.toml 格式或字段错误，请检查第 {line} 行附近").into()
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let s = fs::read_to_string(dir.join("cli.conf"))
+                    .map_err(|_| "找不到 cli.toml 或无法读取旧版 cli.conf")?;
+                Ok(serde_json::from_str(s.trim_start_matches('\u{feff}'))?)
+            }
+            Err(e) => Err(format!("读取 cli.toml 失败：{e}").into()),
+        }
+    }
+
     fn token_env(&self) -> Option<&str> {
         self.tokenkey.strip_prefix("env:")
     }
@@ -88,7 +112,7 @@ impl Config {
                 .ok_or_else(|| format!("未设置 API 密钥环境变量 {name}").into());
         }
         if self.tokenkey == "YOUR_API_KEY" {
-            return Err("请先编辑 cli.conf，填写 tokenkey；本地免鉴权模型可填空字符串。".into());
+            return Err("请先编辑 CLI 配置，填写 tokenkey；本地免鉴权模型可填空字符串。".into());
         }
         Ok(self.tokenkey.clone())
     }
@@ -108,16 +132,15 @@ impl Config {
     }
 }
 fn translation_layout(template: &str, input: &str, language: &str) -> Result<Document> {
-    let mut doc: Document = serde_json::from_str(template.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("translation.json 格式错误：{e}"))?;
-    doc.validate()
-        .map_err(|e| format!("translation.json 布局无效：{e}"))?;
-    doc.text_mut("source")
-        .ok_or("translation.json 缺少 source 文本框")?
-        .text = input.to_owned();
-    let result = doc
-        .text_mut("result")
-        .ok_or("translation.json 缺少 result 文本框")?;
+    let template = template.trim_start_matches('\u{feff}').trim_start();
+    let mut doc: Document = if template.starts_with('{') {
+        serde_json::from_str(template).map_err(|e| format!("JSON 模板格式错误：{e}"))?
+    } else {
+        toml::from_str(template).map_err(|e| format!("TOML 模板格式错误：{e}"))?
+    };
+    doc.validate().map_err(|e| format!("模板布局无效：{e}"))?;
+    doc.text_mut("source").ok_or("模板缺少 source 文本框")?.text = input.to_owned();
+    let result = doc.text_mut("result").ok_or("模板缺少 result 文本框")?;
     result.text.clear();
     result.label = result.label.replace("{target_language}", language);
     Ok(doc)
@@ -236,19 +259,42 @@ fn stream(reader: impl BufRead, mut append: impl FnMut(&str) -> Result<()>) -> R
     Ok(output)
 }
 
+fn lookup(db: &mut Connection, input: &str, settings: &str) -> Result<Option<String>> {
+    // Serialize schema migration and expiry, never hold a lock during network I/O.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS translations(
+        input TEXT PRIMARY KEY, settings TEXT NOT NULL, output TEXT NOT NULL,
+        last_access INTEGER NOT NULL DEFAULT (unixepoch()))",
+    )?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('translations') WHERE name='last_access')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "ALTER TABLE translations ADD COLUMN last_access INTEGER NOT NULL DEFAULT 0;
+                          UPDATE translations SET last_access=unixepoch();",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS translations_access ON translations(last_access);
+                      DELETE FROM translations WHERE last_access < unixepoch() - 604800;",
+    )?;
+    let cached = tx.query_row(
+        "UPDATE translations SET last_access=unixepoch() WHERE input=? AND settings=? RETURNING output",
+        params![input, settings],
+        |row| row.get(0),
+    ).optional()?;
+    tx.commit()?;
+    Ok(cached)
+}
+
 fn translate(dir: &Path, c: &Config, input: &str, popup: &Popup) -> Result<()> {
-    let db = Connection::open(dir.join("cache.sqlite"))?;
+    let mut db = Connection::open(dir.join("cache.sqlite"))?;
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS translations(input TEXT PRIMARY KEY, settings TEXT NOT NULL, output TEXT NOT NULL)")?;
     let settings = json!([c.url, c.model, c.parameters, c.target_language, c.prompt]).to_string();
-    let cached: Option<String> = db
-        .query_row(
-            "SELECT output FROM translations WHERE input=? AND settings=?",
-            params![input, settings],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(text) = cached {
+    if let Some(text) = lookup(&mut db, input, &settings)? {
         return popup.send("replace", &text);
     }
     let token = c.token()?;
@@ -286,28 +332,61 @@ fn translate(dir: &Path, c: &Config, input: &str, popup: &Popup) -> Result<()> {
         stream(BufReader::new(response), |s| popup.send("append", s))?
     };
     db.execute(
-        "INSERT OR REPLACE INTO translations(input,settings,output) VALUES(?,?,?)",
+        "INSERT OR REPLACE INTO translations(input,settings,output,last_access) VALUES(?,?,?,unixepoch())",
         params![input, settings, text],
     )?;
     Ok(())
 }
-fn run() -> Result<()> {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    if args.len() != 2 || args[0] != "-i" || args[1].trim().is_empty() {
-        return Err("用法：cli.exe -i \"Hello world\"".into());
-    }
-    let dir = env::current_exe()?.parent().unwrap().to_owned();
-    let data =
-        fs::read_to_string(dir.join("cli.conf")).map_err(|e| format!("读取 cli.conf 失败：{e}"))?;
-    let config: Config = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
-    let template = match fs::read_to_string(dir.join("translation.json")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            include_str!("../../translation.json").to_owned()
+#[derive(Default)]
+struct Args {
+    input: String,
+    template: Option<String>,
+    title: Option<String>,
+}
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
+    let mut opts = Args::default();
+    let usage = "用法：cli.exe -i \"Hello world\" [--template layout.json] [--title 标题]";
+    while let Some(flag) = args.next() {
+        let value = args.next().filter(|v| !v.trim().is_empty()).ok_or(usage)?;
+        match flag.as_str() {
+            "-i" if opts.input.is_empty() => opts.input = value,
+            "--template" if opts.template.is_none() => opts.template = Some(value),
+            "--title" if opts.title.is_none() => opts.title = Some(value),
+            _ => return Err(usage.into()),
         }
-        Err(e) => return Err(format!("读取 translation.json 失败：{e}").into()),
+    }
+    if opts.input.is_empty() {
+        return Err(usage.into());
+    }
+    Ok(opts)
+}
+fn run() -> Result<()> {
+    let args = parse_args(env::args().skip(1))?;
+    let dir = env::current_exe()?.parent().unwrap().to_owned();
+    let config = Config::load(&dir)?;
+    let name = args
+        .template
+        .or(config.template.clone().filter(|v| !v.trim().is_empty()));
+    let path = match name.as_deref() {
+        Some(path) => dir.join(path),
+        None if !dir.join("translation.toml").try_exists()? => dir.join("translation.json"),
+        None => dir.join("translation.toml"),
     };
-    let mut doc = translation_layout(&template, &args[1], &config.target_language)?;
+    let template = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if name.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            include_str!("../../translation.toml").to_owned()
+        }
+        Err(e) => return Err(format!("读取 {} 失败：{e}", path.display()).into()),
+    };
+    let mut doc = translation_layout(&template, &args.input, &config.target_language)
+        .map_err(|e| format!("{}：{e}", path.display()))?;
+    if let Some(title) = args
+        .title
+        .or(config.title.clone().filter(|v| !v.trim().is_empty()))
+    {
+        doc.title = title;
+    }
     doc.icon = Some(match config.icon.as_deref().filter(|s| !s.is_empty()) {
         Some(path) => BASE64_STANDARD
             .encode(fs::read(dir.join(path)).map_err(|e| format!("无法读取图标 {path}：{e}"))?),
@@ -317,7 +396,7 @@ fn run() -> Result<()> {
             .unwrap_or_else(|| BASE64_STANDARD.encode(popuphost::default_icon())),
     });
     let popup = Popup::open(&dir, doc, config.token_env())?;
-    if let Err(e) = translate(&dir, &config, &args[1], &popup) {
+    if let Err(e) = translate(&dir, &config, &args.input, &popup) {
         let _ = popup.send("error", &e.to_string());
         return Err(e);
     }
@@ -337,14 +416,47 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     #[test]
+    fn migrate_refresh_and_expire() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE translations(input TEXT PRIMARY KEY, settings TEXT NOT NULL, output TEXT NOT NULL);
+            INSERT INTO translations VALUES('a','s','A'),('b','s','B'),('c','s','C');").unwrap();
+        assert_eq!(lookup(&mut db, "a", "s").unwrap().as_deref(), Some("A"));
+        db.execute_batch("UPDATE translations SET last_access=unixepoch()-500000")
+            .unwrap();
+        assert_eq!(lookup(&mut db, "a", "s").unwrap().as_deref(), Some("A"));
+        assert_eq!(lookup(&mut db, "b", "other").unwrap(), None);
+        db.execute_batch("UPDATE translations SET last_access=last_access-200000")
+            .unwrap();
+        assert_eq!(lookup(&mut db, "b", "s").unwrap(), None);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM translations", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(lookup(&mut db, "a", "s").unwrap().as_deref(), Some("A"));
+    }
+    #[test]
+    fn example_config_and_legacy_layout() {
+        let c: Config = toml::from_str(include_str!("../../cli.toml.example")).unwrap();
+        assert_eq!(c.parameters["temperature"], 0.2);
+        assert_eq!(c.template.as_deref(), Some("translation.toml"));
+        let doc =
+            translation_layout(include_str!("../../examples/translation.json"), "x", "en").unwrap();
+        assert_eq!(doc.text("source").unwrap().text, "x");
+    }
+
+    #[test]
     fn translation_binds_data_to_nodes() {
         let input = "原文\n\"{target_language}\"";
         let doc =
-            translation_layout(include_str!("../../translation.json"), input, "日语").unwrap();
+            translation_layout(include_str!("../../translation.toml"), input, "日语").unwrap();
         let wire = serde_json::to_vec(&doc).unwrap();
         let received: Document = serde_json::from_slice(&wire).unwrap();
         received.validate().unwrap();
         assert_eq!(received.text("source").unwrap().text, input);
+        assert_eq!(received.text("source").unwrap().font_size, Some(16));
+        assert_eq!(received.text("result").unwrap().weight, Some(58));
         assert_eq!(received.text("result").unwrap().label, "译文  ·  日语");
         assert!(received.text("result").unwrap().streaming);
         assert!(

@@ -2,7 +2,7 @@
   "name": "PopupHost 翻译",
   "identifier": "local.popuphost.translate",
   "version": "1.0.1",
-  "description": "点击翻译，将选中文字交给本机 PopupHost CLI。未命中缓存时由 CLI 发送至 cli.conf 配置的模型。",
+  "description": "点击翻译，将选中文字交给本机 PopupHost CLI。未命中缓存时由 CLI 发送至 CLI 配置的模型。",
   "platforms": ["windows"],
   "icon": "translate",
   "options": [

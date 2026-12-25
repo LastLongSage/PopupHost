@@ -27,12 +27,19 @@ struct Alert {
     message: String,
     icon: Option<String>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinMode {
+    AutoClose,
+    Fixed,
+    Topmost,
+}
+
 pub struct Panel {
     pub icon: Bitmap,
     pub content: Document,
     pub done: bool,
     pub opened: bool,
-    pub pinned: bool,
+    pub pin: PinMode,
     pub was_focused: bool,
     pub size: Option<(f32, f32)>,
 }
@@ -102,8 +109,11 @@ fn open_panel(host: Host, mut content: Document, done: bool) -> Result<Json<Sess
     if sessions.panels.len() >= 32 {
         return Err(Status::TOO_MANY_REQUESTS);
     }
-    sessions.next += 1;
-    let id = sessions.next;
+    let id = sessions
+        .next
+        .checked_add(1)
+        .ok_or(Status::SERVICE_UNAVAILABLE)?;
+    sessions.next = id;
     sessions.panels.insert(
         Window::named(id),
         Panel {
@@ -111,7 +121,7 @@ fn open_panel(host: Host, mut content: Document, done: bool) -> Result<Json<Sess
             content,
             done,
             opened: false,
-            pinned: false,
+            pin: PinMode::AutoClose,
             was_focused: false,
             size: None,
         },
@@ -247,6 +257,23 @@ pub async fn serve(
 mod tests {
     use super::*;
     #[test]
+    fn session_ids_are_not_recycled() {
+        let host = Host(Default::default(), Waker::new(|| {}));
+        let open = || {
+            open_panel(
+                host.clone(),
+                Document::alert("test".into(), "ok".into(), None),
+                true,
+            )
+        };
+        assert_eq!(open().unwrap().id, 1);
+        host.0.lock().unwrap().panels.clear();
+        assert_eq!(open().unwrap().id, 2);
+        host.0.lock().unwrap().next = u64::MAX;
+        assert_eq!(open().err(), Some(Status::SERVICE_UNAVAILABLE));
+    }
+
+    #[test]
     fn update_by_element_id() {
         let host = Host(Default::default(), Waker::new(|| {}));
         let doc: Document = serde_json::from_str(include_str!("../examples/render.json")).unwrap();
@@ -342,6 +369,7 @@ mod tests {
             rt.block_on(create(
                 State(host.clone()),
                 Json(Create {
+                    title: String::new(),
                     source: "a".into(),
                     icon: None,
                     source_label: String::new(),

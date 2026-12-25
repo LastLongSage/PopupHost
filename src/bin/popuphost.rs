@@ -7,12 +7,12 @@ mod render;
 mod settings;
 #[path = "../tray.rs"]
 mod tray;
-use api::{Host, Sessions};
-use cpui::{App, AppControl, IconName, Options, Ui};
+use api::{Host, PinMode, Sessions};
+use cpui::{App, AppControl, Bitmap, IconName, IconSource, Options, Ui};
 use popuphost::{address, document};
 use std::{
     net::TcpListener,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 struct Desktop {
@@ -74,7 +74,9 @@ impl App for Desktop {
                 return app.windows().contains(&window);
             }
             p.opened = true;
-            p.pinned = self.prefs.pinned;
+            if self.prefs.pinned {
+                p.pin = PinMode::Fixed;
+            }
             let options = Options::new(p.content.title())
                 .appearance(self.prefs.appearance())
                 .decorations(false)
@@ -118,7 +120,7 @@ impl App for Desktop {
         // focused -> unfocused transition should dismiss an unpinned popup.
         let focused = ui.window_focused();
         let lost_focus = std::mem::replace(&mut p.was_focused, focused) && !focused;
-        if lost_focus && !p.pinned {
+        if lost_focus && p.pin == PinMode::AutoClose {
             ui.request_close();
             return;
         }
@@ -136,7 +138,7 @@ impl App for Desktop {
         }
         ui.column().fill().bordered().children(|ui| {
             title_bar(ui, p);
-            render::body(ui, &p.content, &self.prefs, p.done);
+            render::body(ui, &p.content, p.done);
         });
     }
     fn close_requested(&mut self, window: cpui::Window) -> bool {
@@ -164,10 +166,25 @@ impl App for Desktop {
 impl Desktop {
     fn save_size(&self) {
         if self.prefs.remember {
-            let _ = settings::write_json(&settings::directory().join("size.json"), &self.size);
+            let _ = settings::save_size(&settings::directory(), self.size);
         }
     }
 }
+fn tilted_pin(ui: &Ui<'_>) -> IconSource {
+    static WHITE: LazyLock<Bitmap> = LazyLock::new(|| {
+        Bitmap::from_png(include_bytes!("../../assets/pin-tilted-white.png")).unwrap()
+    });
+    static BLACK: LazyLock<Bitmap> = LazyLock::new(|| {
+        Bitmap::from_png(include_bytes!("../../assets/pin-tilted-black.png")).unwrap()
+    });
+    let bitmap = if ui.theme().accent_foreground.r > 0.5 {
+        &*WHITE
+    } else {
+        &*BLACK
+    };
+    bitmap.into()
+}
+
 fn title_bar(ui: &mut Ui<'_>, panel: &mut api::Panel) {
     ui.row()
         .w_fill()
@@ -184,19 +201,24 @@ fn title_bar(ui: &mut Ui<'_>, panel: &mut api::Panel) {
                 .text_size(14)
                 .w_fill()
                 .truncate();
-            let label = if panel.pinned {
-                "取消固定"
-            } else {
-                "固定"
+            let (icon, label, next) = match panel.pin {
+                PinMode::AutoClose => (IconName::Pin.into(), "失焦关闭 · 点击固定", PinMode::Fixed),
+                PinMode::Fixed => (IconName::Pin.into(), "已固定 · 点击置顶", PinMode::Topmost),
+                PinMode::Topmost => (
+                    tilted_pin(ui),
+                    "已置顶 · 点击恢复失焦关闭",
+                    PinMode::AutoClose,
+                ),
             };
-            let pin = ui.button(label).icon(IconName::Pin).icon_only();
-            let pin = if panel.pinned {
-                pin.primary()
-            } else {
+            let pin = ui.button(label).icon(icon).icon_only();
+            let pin = if panel.pin == PinMode::AutoClose {
                 pin.ghost()
+            } else {
+                pin.primary()
             };
             if pin.tooltip(label).clicked() {
-                panel.pinned = !panel.pinned;
+                panel.pin = next;
+                ui.set_always_on_top(next == PinMode::Topmost);
             }
             if ui
                 .button("最小化")
@@ -256,7 +278,7 @@ mod tests {
     use cpui::{Context, Offscreen, Theme, Window};
 
     #[test]
-    fn pin_toggle_controls_blur_only() {
+    fn pin_cycles_through_three_modes() {
         let mut app = Desktop {
             access: Default::default(),
             tray: None,
@@ -272,6 +294,7 @@ mod tests {
             api::Panel {
                 icon: cpui::Bitmap::from_png(popuphost::default_icon()).unwrap(),
                 content: document::Document::two_panes(popuphost::Create {
+                    title: String::new(),
                     source: "Test".into(),
                     icon: None,
                     source_label: String::new(),
@@ -279,7 +302,7 @@ mod tests {
                 }),
                 done: false,
                 opened: true,
-                pinned: false,
+                pin: PinMode::AutoClose,
                 was_focused: false,
                 size: None,
             },
@@ -288,7 +311,7 @@ mod tests {
         let mut target = Offscreen::new(540., 360., 1.).unwrap();
         ctx.set_window_focused(false);
         assert!(!ctx.frame(&mut target, &mut app).request_close);
-        for pinned in [true, false] {
+        for mode in [PinMode::Fixed, PinMode::Topmost, PinMode::AutoClose] {
             ctx.set_window_focused(true);
             ctx.frame(&mut target, &mut app);
             for down in [true, false] {
@@ -296,14 +319,17 @@ mod tests {
                 ctx.input.pressed = down;
                 ctx.input.down = down;
                 ctx.input.released = !down;
-                ctx.frame(&mut target, &mut app);
+                let frame = ctx.frame(&mut target, &mut app);
+                if !down {
+                    assert_eq!(frame.always_on_top, Some(mode == PinMode::Topmost));
+                }
             }
-            assert_eq!(
-                app.sessions.lock().unwrap().panels[&Window::MAIN].pinned,
-                pinned
-            );
+            assert_eq!(app.sessions.lock().unwrap().panels[&Window::MAIN].pin, mode);
             ctx.set_window_focused(false);
-            assert_eq!(ctx.frame(&mut target, &mut app).request_close, !pinned);
+            assert_eq!(
+                ctx.frame(&mut target, &mut app).request_close,
+                mode == PinMode::AutoClose
+            );
         }
     }
 }

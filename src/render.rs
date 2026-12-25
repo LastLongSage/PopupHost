@@ -1,40 +1,26 @@
-use crate::{
-    document::{Action, Block, Document, Inline, TextBox},
-    settings::Preferences,
-};
+use crate::document::{Action, Block, Document, Inline, TextBox};
 use cpui::Ui;
 
 const ROW_HEIGHT: f32 = 56.;
 pub const TITLE_HEIGHT: f32 = 42.;
 
-pub fn body(ui: &mut Ui<'_>, doc: &Document, prefs: &Preferences, done: bool) {
-    let mut weights = Vec::new();
+pub fn body(ui: &mut Ui<'_>, doc: &Document, done: bool) {
+    let mut rows = 0;
+    let mut total = 0;
     for block in &doc.body {
-        if let Block::Text(t) = block {
-            weights.push(t.weight);
+        match block {
+            Block::Text(t) => total += t.weight.unwrap_or(1),
+            Block::Row { .. } => rows += 1,
         }
     }
-    // Two unweighted text boxes inherit the user's divider position.
-    if weights == [None, None] {
-        weights = [Some(prefs.split), Some(100 - prefs.split)].into();
-    }
-    let total = weights.iter().map(|w| w.unwrap_or(1)).sum::<u32>().max(1) as f32;
-    let rows = doc.body.len() - weights.len();
     let space = ui.window_size().1 - TITLE_HEIGHT - 2. - ROW_HEIGHT * rows as f32;
-    let mut index = 0;
     // Scroll the column only when the individual minimum heights exceed the window.
     ui.scroll().fill().children(|ui| {
         for (key, block) in doc.body.iter().enumerate() {
             ui.key(key, |ui| match block {
                 Block::Text(t) => {
-                    let height = space * weights[index].unwrap_or(1) as f32 / total;
-                    let default_size = if index == 0 && weights.len() > 1 {
-                        prefs.top_font
-                    } else {
-                        prefs.bottom_font
-                    };
-                    text_box(ui, t, default_size, height, done);
-                    index += 1;
+                    let height = space * t.weight.unwrap_or(1) as f32 / total as f32;
+                    text_box(ui, t, height, done);
                 }
                 Block::Row { children } => row(ui, doc, children),
             });
@@ -42,8 +28,8 @@ pub fn body(ui: &mut Ui<'_>, doc: &Document, prefs: &Preferences, done: bool) {
     });
 }
 
-fn text_box(ui: &mut Ui<'_>, t: &TextBox, default_size: u32, height: f32, done: bool) {
-    let font = t.font_size.unwrap_or(default_size);
+fn text_box(ui: &mut Ui<'_>, t: &TextBox, height: f32, done: bool) {
+    let font = t.font_size.unwrap_or(18);
     let min = font as f32 * 1.5 + if t.label.is_empty() { 24. } else { 48. };
     let pane = ui.column().w_fill().h(height.max(min)).px(18).py(10).gap(6);
     let pane = if t.muted {
@@ -147,7 +133,7 @@ mod tests {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().fill().bordered().children(|ui| {
                     ui.row().w_fill().h(TITLE_HEIGHT).children(|_| {});
-                    body(ui, &self.0, &Preferences::default(), true);
+                    body(ui, &self.0, true);
                 });
             }
         }

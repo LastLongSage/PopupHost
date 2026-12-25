@@ -11,7 +11,7 @@ import {runInNewContext} from 'node:vm';
 const dir=mkdtempSync(resolve("target/smoke-"));
 for (const exe of ["cli.exe","popuphost.exe"]) copyFileSync("target/release/"+exe, join(dir,exe));
 // Keep the test window open if an unrelated app takes focus. focus.ps1 tests blur.
-writeFileSync(join(dir,'settings.json'),JSON.stringify({pinned:true}));
+writeFileSync(join(dir,'popuphost.toml'),'pinned = true\n');
 const requests=[];
 const server=createServer(async(req,res)=>{
   let body="";
@@ -28,13 +28,23 @@ const server=createServer(async(req,res)=>{
 });
 server.listen(0,"127.0.0.1");
 await once(server,'listening');
-const cfg={...JSON.parse(readFileSync("cli.conf.example","utf8")),url:"http://127.0.0.1:"+server.address().port,tokenkey:"mock"};
+const cfg={
+  url:"http://127.0.0.1:"+server.address().port, tokenkey:"mock", model:"mock",
+  target_language:"简体中文", prompt:"翻译成{target_language}", parameters:{temperature:0.2}
+};
 const env={...process.env,POPUPHOST_HOME:dir,POPUPHOST_PORT:String(20000+process.pid%20000)};
 const ps=command=>execFileSync('powershell.exe',['-NoProfile','-Command',
   '$p=Get-Process popuphost -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq (Join-Path $env:POPUPHOST_HOME popuphost.exe)}; '+command],{env,encoding:"utf8"}).trim();
-const run=async()=>{
-  writeFileSync(join(dir,"cli.conf"),JSON.stringify(cfg));
-  await promisify(execFile)(join(dir,"cli.exe"),["-i","Hello, world!"],{env,timeout:15000});
+const run=async(...options)=>{
+  if (!cfg.template) {
+    writeFileSync(join(dir,"cli.conf"),JSON.stringify(cfg));
+  } else {
+    const {parameters,...fields}=cfg;
+    const lines=Object.entries(fields).map(([k,v])=>k+" = "+JSON.stringify(v));
+    lines.push("[parameters]", "temperature = "+parameters.temperature);
+    writeFileSync(join(dir,"cli.toml"),lines.join("\n"));
+  }
+  await promisify(execFile)(join(dir,"cli.exe"),["-i","Hello, world!",...options],{env,timeout:15000});
 };
 try {
   await run();
@@ -63,15 +73,25 @@ try {
   assert.notEqual(resized,'');
   assert.equal(ps(windowScript+'[PopupWindows]::PostMessageW($hwnd,16,0,0)'),'True');
   await new Promise(r=>setTimeout(r,400));
-  console.log("Saved size",readFileSync(join(dir,"size.json"),"utf8"));
+  const state=readFileSync(join(dir,"popuphost.state"));
+  assert.equal(state.length,12);
+  assert.equal(state.toString("ascii",0,4),"PHS1");
+  assert.ok(state.readFloatLE(4)>540 && state.readFloatLE(8)>360);
   // First invocation used the embedded layout. A custom button should not invalidate the cache.
-  const layout=JSON.parse(readFileSync("translation.json","utf8"));
+  const layout=JSON.parse(readFileSync("examples/translation.json","utf8"));
   layout.body.push({type:"row",children:[{type:"spacer"},{type:"button",label:"Copy",action:"copy",target:"result"}]});
-  writeFileSync(join(dir,"translation.json"),JSON.stringify(layout));
-  await run();
+  layout.title="Template";
+  layout.body[0].font_size=21;
+  writeFileSync(join(dir,"custom.json"),JSON.stringify(layout));
+  cfg.title="Config";
+  await run("--template","custom.json","--title","PopupHost");
   assert.equal(ps('$p.Id'),pid);
 
   assert.equal(ps(bounds),resized);
+  copyFileSync("translation.toml",join(dir,"translation.toml"));
+  cfg.template="translation.toml";
+  await run();
+  assert.equal(ps("Add-Type -AssemblyName UIAutomationClient; $root=[System.Windows.Automation.AutomationElement]::RootElement; $root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ProcessId -eq $p.Id -and $_.Current.Name -eq 'Config' } | ForEach-Object { $_.Current.Name }"),"Config");
   assert.equal(requests.length,1);
   const url='http://127.0.0.1:'+env.POPUPHOST_PORT+'/v1/sessions';
   const headers={'Content-Type':'application/json',Authorization:'Bearer '+readFileSync(join(dir,'token'),'utf8')};

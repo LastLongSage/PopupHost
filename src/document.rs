@@ -64,6 +64,7 @@ pub enum Action {
 impl Document {
     pub fn two_panes(c: Create) -> Self {
         Self {
+            title: c.title,
             icon: c.icon,
             body: vec![
                 Block::Text(TextBox {

@@ -26,6 +26,8 @@ pub fn address() -> String {
 #[derive(Serialize, Deserialize)]
 pub struct Create {
     #[serde(default)]
+    pub title: String,
+    #[serde(default)]
     pub icon: Option<String>,
     pub source: String,
     #[serde(default)]

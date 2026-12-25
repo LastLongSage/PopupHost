@@ -2,11 +2,11 @@
   "title": "翻译",
   "body": [
     {
-      "type": "text", "id": "source", "label": "原文",
+      "type": "text", "id": "source", "font_size": 16, "weight": 42, "label": "原文",
       "text": "The first snow fell overnight.", "muted": true
     },
     {
-      "type": "text", "id": "result", "label": "译文",
+      "type": "text", "id": "result", "font_size": 18, "weight": 58, "label": "译文",
       "streaming": true
     }
   ]

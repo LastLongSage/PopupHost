@@ -1,0 +1,17 @@
+title = "PopupHost"
+
+[[body]]
+type = "text"
+id = "source"
+label = "原文"
+font_size = 16
+weight = 42
+muted = true
+
+[[body]]
+type = "text"
+id = "result"
+label = "译文  ·  {target_language}"
+font_size = 18
+weight = 58
+streaming = true
