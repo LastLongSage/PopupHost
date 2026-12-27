@@ -1,16 +1,25 @@
 $ErrorActionPreference='Stop'
 Add-Type -Path (Join-Path $PSScriptRoot 'PopupWindows.cs')
 Add-Type -AssemblyName UIAutomationClient
-function Invoke-TestPin($handle) {
+function Get-TestPin($handle) {
     $window=[System.Windows.Automation.AutomationElement]::FromHandle($handle)
     $elements=$window.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
     foreach($element in $elements){
         if($element.Current.Name -match '^(失焦关闭|已固定|已置顶) · 点击'){
-            $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            return
+            return $element
         }
     }
     throw 'Pin button missing'
+}
+function Invoke-TestPin($handle) {
+    (Get-TestPin $handle).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+function Send-TestEscape($handle) {
+    [void][PopupWindows]::PostMessageW($handle,0x100,27,0x00010001)
+    Start-Sleep -Milliseconds 200
+    [void][PopupWindows]::PostMessageW($handle,0x100,27,0x40010001)
+    [void][PopupWindows]::PostMessageW($handle,0x101,27,0xc0010001)
+    Start-Sleep -Milliseconds 250
 }
 $exe=Join-Path $PSScriptRoot '../target/release/popuphost.exe'
 foreach($pinned in $false,$true){
@@ -54,6 +63,20 @@ foreach($pinned in $false,$true){
         if($response.StatusCode -ne $(if($pinned){204}else{404})){throw 'Wrong session lifetime'}
         if($pinned){
             if(!([PopupWindows]::GetWindowLongW($old,-20) -band 8)){throw 'Lost topmost on blur'}
+            $active=[PopupWindows]::GetForegroundWindow()
+            if($active -eq $old -or !$after.Contains($active)){throw 'New popup did not activate'}
+            Send-TestEscape $old
+            if((Get-TestPin $old).Current.Name -notlike '已置顶*'){throw 'Inactive popup handled Escape'}
+            Invoke-TestPin $active
+            Start-Sleep -Milliseconds 400
+            if(!([PopupWindows]::GetWindowLongW($active,-20) -band 8)){throw 'Expected topmost'}
+            Send-TestEscape $active
+            if(([PopupWindows]::GetWindowLongW($active,-20) -band 8) -or (Get-TestPin $active).Current.Name -notlike '已固定*'){throw 'Expected fixed'}
+            Send-TestEscape $active
+            if((Get-TestPin $active).Current.Name -notlike '失焦关闭*'){throw 'Expected auto close'}
+            Send-TestEscape $active
+            if([PopupWindows]::Find($process.Id).Contains($active)){throw 'Escape failed to close'}
+            if((Get-TestPin $old).Current.Name -notlike '已置顶*'){throw 'Other popup changed'}
             [void][PopupWindows]::PostMessageW($old,16,0,0)
             Start-Sleep -Milliseconds 450
             if([PopupWindows]::Find($process.Id).Contains($old)){throw 'Manual close failed'}

@@ -8,7 +8,7 @@ mod settings;
 #[path = "../tray.rs"]
 mod tray;
 use api::{Host, PinMode, Sessions};
-use cpui::{App, AppControl, Bitmap, IconName, IconSource, Options, Ui};
+use cpui::{App, AppControl, Bitmap, IconName, IconSource, Key, Options, Shortcut, Ui};
 use popuphost::{address, document};
 use std::{
     net::TcpListener,
@@ -119,10 +119,34 @@ impl App for Desktop {
         // CPUI renders once before showing the native window. Only a true
         // focused -> unfocused transition should dismiss an unpinned popup.
         let focused = ui.window_focused();
-        let lost_focus = std::mem::replace(&mut p.was_focused, focused) && !focused;
-        if lost_focus && p.pin == PinMode::AutoClose {
+        let was_focused = std::mem::replace(&mut p.was_focused, focused);
+        if was_focused && !focused && p.pin == PinMode::AutoClose {
             ui.request_close();
             return;
+        }
+        if focused {
+            if !was_focused {
+                filter_escape_repeats(ui);
+            }
+            let presses = ui
+                .input()
+                .shortcuts
+                .iter()
+                .filter(|&&s| s == Shortcut::new(Key::Escape))
+                .count();
+            for _ in 0..presses {
+                match p.pin {
+                    PinMode::Topmost => {
+                        p.pin = PinMode::Fixed;
+                        ui.set_always_on_top(false);
+                    }
+                    PinMode::Fixed => p.pin = PinMode::AutoClose,
+                    PinMode::AutoClose => {
+                        ui.request_close();
+                        return;
+                    }
+                }
+            }
         }
         let size = ui.window_size();
         if p.content.remember_size()
@@ -170,6 +194,46 @@ impl Desktop {
         }
     }
 }
+// CPUI exposes presses but drops the native auto-repeat flag. Filter only
+// repeated Esc messages on this popup's HWND before CPUI receives them.
+fn filter_escape_repeats(ui: &Ui<'_>) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::*,
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{WM_KEYDOWN, WM_NCDESTROY},
+        },
+    };
+    unsafe extern "system" fn filter(
+        hwnd: HWND,
+        msg: u32,
+        key: WPARAM,
+        flags: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        const ESC: WPARAM = 0x1b;
+        if msg == WM_KEYDOWN && key == ESC && flags & (1 << 30) != 0 {
+            return 0;
+        }
+        unsafe {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(filter), id);
+            }
+            DefSubclassProc(hwnd, msg, key, flags)
+        }
+    }
+    if let Ok(handle) = ui.window_handle()
+        && let RawWindowHandle::Win32(win) = handle.as_raw()
+    {
+        // Same-thread installation. Reusing the callback/id pair is idempotent.
+        unsafe {
+            SetWindowSubclass(win.hwnd.get() as HWND, Some(filter), 1, 0);
+        }
+    }
+}
+
 fn tilted_pin(ui: &Ui<'_>) -> IconSource {
     static WHITE: LazyLock<Bitmap> = LazyLock::new(|| {
         Bitmap::from_png(include_bytes!("../../assets/pin-tilted-white.png")).unwrap()
@@ -277,9 +341,8 @@ mod tests {
     use super::*;
     use cpui::{Context, Offscreen, Theme, Window};
 
-    #[test]
-    fn pin_cycles_through_three_modes() {
-        let mut app = Desktop {
+    fn test_desktop() -> Desktop {
+        let app = Desktop {
             access: Default::default(),
             tray: None,
             show_settings: false,
@@ -307,6 +370,40 @@ mod tests {
                 size: None,
             },
         );
+        app
+    }
+
+    #[test]
+    fn escape_steps_down_only_when_focused() {
+        let mut app = test_desktop();
+        app.sessions
+            .lock()
+            .unwrap()
+            .panels
+            .get_mut(&Window::MAIN)
+            .unwrap()
+            .pin = PinMode::Topmost;
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540., 360., 1.).unwrap();
+        for (focused, mode, top, close) in [
+            (false, PinMode::Topmost, None, false),
+            (true, PinMode::Fixed, Some(false), false),
+            (false, PinMode::Fixed, None, false),
+            (true, PinMode::AutoClose, None, false),
+            (true, PinMode::AutoClose, None, true),
+        ] {
+            ctx.set_window_focused(focused);
+            ctx.input.push_shortcut(Shortcut::new(Key::Escape));
+            let frame = ctx.frame(&mut target, &mut app);
+            assert_eq!(frame.request_close, close);
+            assert_eq!(frame.always_on_top, top);
+            assert_eq!(app.sessions.lock().unwrap().panels[&Window::MAIN].pin, mode);
+        }
+    }
+
+    #[test]
+    fn pin_cycles_through_three_modes() {
+        let mut app = test_desktop();
         let mut ctx = Context::new(Theme::light());
         let mut target = Offscreen::new(540., 360., 1.).unwrap();
         ctx.set_window_focused(false);
